@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <title>Санкт‑Петербург: ближайшие больницы + кратчайший маршрут на машине</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+  <style>
+    body { margin:0; font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial; }
+    #map { height: 100vh; width: 100vw; }
+    .panel {
+      position: absolute; top: 10px; left: 10px; z-index: 1000;
+      background: white; padding: 10px; border-radius: 6px; box-shadow: 0 2px 10px rgba(0,0,0,.15);
+      width: 380px;
+    }
+    .row { margin-bottom: 8px; }
+    .row label { display:block; font-size: 12px; color:#333; margin-bottom: 4px; }
+    .row input, .row select { width: 100%; padding: 6px; box-sizing: border-box; }
+    button { padding: 8px; cursor: pointer; width: 100%; margin-bottom: 6px; }
+    .status { font-size: 12px; color:#111; margin-top: 8px; white-space: pre-wrap; }
+    .list {
+      max-height: 260px; overflow:auto; border:1px solid #eee; padding:6px; border-radius:6px;
+      font-size: 12px;
+    }
+    .item { padding:6px; border-bottom:1px dashed #eee; }
+    .item:last-child { border-bottom:none; }
+    .item button { width:auto; margin:6px 0 0 0; }
+    .muted { color:#666; }
+  </style>
+</head>
+<body>
+<div id="map"></div>
+
+<div class="panel">
+  <div class="row">
+    <label>База API (backend)</label>
+    <input id="apiBase" value="http://127.0.0.1:8000" />
+  </div>
+
+  <div class="row">
+    <label>Адрес (необязательно)</label>
+    <input id="addr" placeholder="Например: Невский проспект 1, Санкт‑Петербург" />
+  </div>
+  <button onclick="doGeocode()">Найти по адресу</button>
+
+  <div class="row">
+    <label>Варианты адреса (если несколько)</label>
+    <select id="geoResults" onchange="selectGeocode()">
+      <option value="">—</option>
+    </select>
+  </div>
+
+  <div class="row">
+    <label>Целевая точка (можно выбрать кликом на карте)</label>
+    <div id="ptInfo" class="muted">Не задано</div>
+  </div>
+
+  <div class="row">
+    <label>Радиус поиска (м, настраиваемый)</label>
+    <input id="radius" value="3000" />
+  </div>
+
+  <button onclick="searchHospitals()">Найти больницы рядом</button>
+  <button onclick="shortestRoute()">Построить кратчайший маршрут (авто)</button>
+  <button onclick="clearAll()">Очистить</button>
+
+  <div class="row">
+    <label>Список больниц (нажмите «Маршрут», чтобы построить путь)</label>
+    <div id="list" class="list"></div>
+  </div>
+
+  <div class="status" id="status"></div>
+</div>
+
+<script>
+  const map = L.map('map').setView([59.9391, 30.3158], 12);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19, attribution: '&copy; OpenStreetMap'
+  }).addTo(map);
+
+  let pointMarker = null;
+  let pointLL = null;
+  let radiusCircle = null;
+
+  let hospitalMarkers = [];
+  let routeLayer = null;
+
+  let geocodeCache = [];
+
+  function apiBase() {
+    return document.getElementById("apiBase").value.trim();
+  }
+  function setStatus(msg) {
+    document.getElementById("status").innerText = msg || "";
+  }
+  function radiusMeters() {
+    return parseFloat(document.getElementById("radius").value || "3000");
+  }
+
+  function setPoint(lat, lon, zoomTo=true) {
+    pointLL = { lat: lat, lng: lon };
+    if (pointMarker) map.removeLayer(pointMarker);
+    pointMarker = L.marker(pointLL).addTo(map);
+    document.getElementById("ptInfo").innerText = `lon=${lon.toFixed(6)}, lat=${lat.toFixed(6)}`;
+    if (zoomTo) map.setView([lat, lon], 14);
+
+    if (radiusCircle) map.removeLayer(radiusCircle);
+    radiusCircle = L.circle([lat, lon], { radius: radiusMeters() }).addTo(map);
+  }
+
+  map.on('click', function(e) {
+    setPoint(e.latlng.lat, e.latlng.lng, false);
+    setStatus("Целевая точка задана кликом по карте.");
+  });
+
+  async function postJson(path, payload) {
+    const res = await fetch(apiBase() + path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) {
+      const txt = await res.text();
+      throw new Error(txt || res.statusText);
+    }
+    return await res.json();
+  }
+
+  function clearHospitals() {
+    hospitalMarkers.forEach(m => map.removeLayer(m));
+    hospitalMarkers = [];
+    document.getElementById("list").innerHTML = "";
+  }
+  function clearRoute() {
+    if (routeLayer) map.removeLayer(routeLayer);
+    routeLayer = null;
+  }
+  function clearAll() {
+    clearHospitals();
+    clearRoute();
+    if (radiusCircle) { map.removeLayer(radiusCircle); radiusCircle = null; }
+    setStatus("Очищено.");
+  }
+
+  // ---------- 地址定位 ----------
+  async function doGeocode() {
+    const addr = document.getElementById("addr").value.trim();
+    if (!addr) return setStatus("Введите адрес.");
+    setStatus("Поиск адреса…");
+    try {
+      const out = await postJson("/geocode", { q: addr, limit: 5 });
+      geocodeCache = out.results || [];
+
+      const sel = document.getElementById("geoResults");
+      sel.innerHTML = '<option value="">—</option>';
+      geocodeCache.forEach((r, idx) => {
+        const opt = document.createElement("option");
+        opt.value = String(idx);
+        opt.textContent = r.display_name;
+        sel.appendChild(opt);
+      });
+
+      if (geocodeCache.length === 1) {
+        setPoint(geocodeCache[0].lat, geocodeCache[0].lon, true);
+      }
+      setStatus(`Поиск завершён: вариантов — ${geocodeCache.length}.`);
+    } catch (e) {
+      setStatus("Ошибка: " + e.message);
+    }
+  }
+
+  function selectGeocode() {
+    const v = document.getElementById("geoResults").value;
+    if (v === "") return;
+    const r = geocodeCache[parseInt(v, 10)];
+    if (!r) return;
+    setPoint(r.lat, r.lon, true);
+    setStatus("Выбран результат геокодирования.");
+  }
+
+  // ---------- 搜索附近医院 ----------
+  async function searchHospitals() {
+    if (!pointLL) return setStatus("Сначала задайте точку: кликните по карте или найдите адрес.");
+
+    if (radiusCircle) map.removeLayer(radiusCircle);
+    radiusCircle = L.circle([pointLL.lat, pointLL.lng], { radius: radiusMeters() }).addTo(map);
+
+    setStatus("Поиск ближайших больниц…");
+    clearHospitals();
+    clearRoute();
+
+    try {
+      const out = await postJson("/hospitals/nearby", {
+        lon: pointLL.lng, lat: pointLL.lat,
+        radius_m: radiusMeters(),
+        limit: 200
+      });
+
+      const fc = out.hospitals;
+      const feats = (fc && fc.features) ? fc.features : [];
+      if (feats.length === 0) {
+        setStatus("В заданном радиусе больницы не найдены (увеличьте радиус).");
+        return;
+      }
+
+      const listEl = document.getElementById("list");
+      listEl.innerHTML = "";
+
+      feats.forEach((f, idx) => {
+        const p = f.properties || {};
+        const hLat = p.lat, hLon = p.lon;
+        const name = p.name || "(без названия)";
+        const dist = (p.dist_m !== undefined) ? Number(p.dist_m) : null;
+
+        const marker = L.marker([hLat, hLon]).addTo(map);
+        marker.bindPopup(`<b>${name}</b><br/>По прямой: ${dist ? dist.toFixed(0) : "?"} м<br/>id=${p.id}`);
+        marker.on("click", () => drawRouteTo(p.id));
+        hospitalMarkers.push(marker);
+
+        const div = document.createElement("div");
+        div.className = "item";
+        div.innerHTML = `
+          <div><b>${idx+1}. ${name}</b></div>
+          <div class="muted">По прямой: ${dist ? dist.toFixed(0) : "?"} м, id=${p.id}</div>
+          <button onclick="drawRouteTo(${p.id})">Маршрут (авто)</button>
+        `;
+        listEl.appendChild(div);
+      });
+
+      setStatus(`Найдено больниц: ${feats.length}. Нажмите «Маршрут», чтобы построить путь.`);
+    } catch (e) {
+      setStatus("Ошибка: " + e.message);
+    }
+  }
+
+  // ---------- 驾车路线（到指定医院） ----------
+  async function drawRouteTo(hospitalId) {
+    if (!pointLL) return setStatus("Сначала задайте целевую точку.");
+    setStatus("Построение маршрута…");
+    clearRoute();
+
+    try {
+      const out = await postJson("/route/to-hospital", {
+        lon: pointLL.lng, lat: pointLL.lat,
+        hospital_id: hospitalId
+      });
+
+      routeLayer = L.geoJSON(out.route).addTo(map);
+
+      const d = out.route.properties.drive_distance_m || 0;
+      const t = out.route.properties.drive_duration_s || 0;
+      setStatus(`Маршрут готов: расстояние ${d.toFixed(0)} м, время ~${Math.round(t/60)} мин.`);
+    } catch (e) {
+      setStatus("Ошибка: " + e.message);
+    }
+  }
+
+  // ---------- 最短驾车路线 ----------
+  async function shortestRoute() {
+    if (!pointLL) return setStatus("Сначала задайте целевую точку.");
+
+    if (radiusCircle) map.removeLayer(radiusCircle);
+    radiusCircle = L.circle([pointLL.lat, pointLL.lng], { radius: radiusMeters() }).addTo(map);
+
+    setStatus("Поиск кратчайшего маршрута (для кандидатов выполняются запросы маршрутизации)…");
+    clearRoute();
+
+    try {
+      const out = await postJson("/route/shortest", {
+        lon: pointLL.lng, lat: pointLL.lat,
+        radius_m: radiusMeters(),
+        candidates: 10
+      });
+
+      const best = out.best;
+      routeLayer = L.geoJSON(best.route).addTo(map);
+
+      const h = best.hospital || {};
+      setStatus(
+        `Лучшая больница: ${h.name || "(未命名)"}\n` +
+        `По прямой: ${Number(best.straight_distance_m || 0).toFixed(0)} m\n` +
+        `На машине: ${Number(best.drive_distance_m || 0).toFixed(0)} m\n` +
+        `Время в пути: ${Math.round(Number(best.drive_duration_s || 0)/60)} мин.\n` +
+        `hospital_id=${h.id}`
+      );
+    } catch (e) {
+      setStatus("Ошибка: " + e.message);
+    }
+  }
+</script>
+</body>
+</html>
